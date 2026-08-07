@@ -1,0 +1,834 @@
+#!/usr/bin/env bash
+# ─────────────────────────────────────────────────────────────────────────────
+# tmux-claude-picker  —  interactive tmux session picker with live AI summaries
+# ─────────────────────────────────────────────────────────────────────────────
+#
+# Requires: tmux, bash 3.2+
+# Optional: claude CLI (AI summaries; without it sessions show "(claude CLI not
+#           found)" and everything else still works), jq or python3 (JSON
+#           parsing; there is a pure-bash fallback)
+#
+# Install:
+#   ./install.sh          (from the repo root)
+# or by hand:
+#   chmod +x bin/tmux-claude-picker && cp bin/tmux-claude-picker ~/.local/bin/
+#
+# Bind it to a tmux popup (see examples/tmux.conf):
+#   bind s display-popup -E -w 90% -h 90% "tmux-claude-picker"
+#
+# Auto-start on SSH login (append to ~/.zshrc or ~/.bashrc):
+#   [[ -z "$TMUX" && -n "$SSH_CONNECTION" ]] && exec tmux-claude-picker
+#
+# Environment:
+#   TCP_MODEL           model used for summaries (default: haiku)
+#   TCP_CAPTURE_LINES   pane lines captured per session (default: 150)
+#   TCP_PREVIEW_LINES   pane lines shown in the preview area (default: 20)
+#   TCP_CACHE_TTL       summary cache lifetime in seconds (default: 3600)
+#   TCP_DEBUG           set to 1 to write a debug log to $CACHE_DIR/picker.log
+#
+# Privacy: generating a summary sends the captured pane text of each session to
+# the `claude` CLI. Leave the CLI uninstalled, or don't use this, if that text
+# must not leave the machine.
+#
+# Note: the implementation comments below are in Traditional Chinese.
+# ─────────────────────────────────────────────────────────────────────────────
+
+set -uo pipefail
+
+# ── 設定 ─────────────────────────────────────────────────────────────────────
+MODEL="${TCP_MODEL:-haiku}"
+CAPTURE_LINES="${TCP_CAPTURE_LINES:-150}"
+PREVIEW_LINES="${TCP_PREVIEW_LINES:-20}"
+
+# 全域狀態
+SELECTED_IDX=0
+SCROLL_OFFSET=0
+TERM_ROWS=24
+TERM_COLS=80
+
+# Session 資料陣列（全域）
+SESSION_DATA=()
+SESSION_SAFE=()  # 預先計算的 sanitized 名稱（與 SESSION_DATA 平行）
+SESSION_FIXED_IDX=()  # 固定編號（對應 tmux list-sessions 原始順序）
+
+# ── Cache & Temp dir ─────────────────────────────────────────────────────────
+CACHE_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}/tmux-claude-picker"
+mkdir -p "$CACHE_DIR"
+
+# ── Debug log ────────────────────────────────────────────────────────────────
+# 預設關閉。開啟時寫進 CACHE_DIR（不是共用的 /tmp），並在啟動時截斷避免無限增長。
+if [[ -n "${TCP_DEBUG:-}" ]]; then
+    LOGFILE="$CACHE_DIR/picker.log"
+    log() { printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*" >> "$LOGFILE"; }
+    : > "$LOGFILE"
+else
+    log() { :; }
+fi
+log "=== picker started (pid=$$, bash=${BASH_VERSION}, TMUX=${TMUX:-unset}) ==="
+
+CACHE_TTL="${TCP_CACHE_TTL:-3600}"  # 預設 1 小時；同一小時內重開 picker 幾乎零成本
+
+# 用固定路徑，避免 macOS 清理 /tmp 導致摘要遺失
+TEMP_DIR="${CACHE_DIR}/runtime"
+mkdir -p "$TEMP_DIR"
+BG_PIDS=""
+
+cleanup() {
+    tput rmcup 2>/dev/null || true
+    tput cnorm 2>/dev/null || true
+    # 不殺背景摘要程序：popup 通常 attach 後立即關閉，若在此 kill，
+    # claude 摘要永遠來不及跑完。改讓背景抓取 detach 後自行完成並寫入快取，
+    # 下次開 picker 就有現成結果（見 fetch_summary_bg / start_background_fetch）。
+    # 不刪除 TEMP_DIR（固定路徑，內容可複用）
+}
+trap cleanup EXIT
+# 訊號 handler 必須明確 exit：若只跑 cleanup 不退出，bash 會繼續主迴圈，
+# kill（SIGTERM）就殺不死 picker
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# ── ANSI 工具 ─────────────────────────────────────────────────────────────────
+ESC=$'\033'
+CSI="${ESC}["
+
+goto()   { printf "${CSI}%d;%dH" "$1" "$2"; }
+clreol() { printf "${CSI}K"; }
+reset_c(){ printf "${CSI}m"; }
+
+update_term_size() {
+    TERM_ROWS=$(tput lines)
+    TERM_COLS=$(tput cols)
+}
+
+strip_ansi() {
+    sed 's/\033\[[0-9;]*[a-zA-Z]//g; s/\033[()]//g'
+}
+
+time_ago() {
+    # time_ago <unix_timestamp> [now] → "3m ago", "2h ago", "5d ago"
+    local ts="$1" now="${2:-}" diff
+    [[ -z "$now" ]] && now=$(date +%s)
+    diff=$(( now - ts ))
+    if (( diff < 60 )); then
+        printf '%ds ago' "$diff"
+    elif (( diff < 3600 )); then
+        printf '%dm ago' $(( diff / 60 ))
+    elif (( diff < 86400 )); then
+        printf '%dh ago' $(( diff / 3600 ))
+    else
+        printf '%dd ago' $(( diff / 86400 ))
+    fi
+}
+
+repeat_char() {
+    # repeat_char <char> <count>
+    local char="$1" count="$2" out="" i=0
+    while (( i < count )); do out="${out}${char}"; (( i++ )); done
+    printf '%s' "$out"
+}
+
+border_line() {
+    printf "${CSI}2m"
+    local _i
+    for (( _i = 0; _i < TERM_COLS; _i++ )); do printf '─'; done
+    printf "${CSI}m"
+    clreol
+    printf '\n'
+}
+
+# ── JSON 工具 ─────────────────────────────────────────────────────────────────
+json_extract() {
+    # json_extract <field> <<< "$json_string"
+    local field="$1"
+    if command -v jq &>/dev/null; then
+        jq -r ".${field} // empty" 2>/dev/null
+    elif command -v python3 &>/dev/null; then
+        python3 -c "
+import sys, json
+try:
+    d = json.load(sys.stdin)
+    print(d.get('${field}', '') or '')
+except:
+    pass
+" 2>/dev/null
+    else
+        grep -o "\"${field}\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" \
+            | sed "s/\"${field}\"[[:space:]]*:[[:space:]]*\"//; s/\"$//"
+    fi
+}
+
+# ── 安全化 session 名稱（用於檔名） ──────────────────────────────────────────
+sanitize() {
+    printf '%s' "$1" | tr -c '[:alnum:]._-' '_'
+}
+
+# ── 取得 tmux sessions ────────────────────────────────────────────────────────
+load_sessions() {
+    SESSION_DATA=()
+    SESSION_SAFE=()
+    SESSION_FIXED_IDX=()
+
+    # 建立固定編號映射（tmux list-sessions 原始順序）
+    # 用換行分隔的 "idx:name" 列表代替 associative array（Bash 3.2 相容）
+    local _fixed_map="" idx=0
+    while IFS= read -r sname; do
+        [[ -n "$sname" ]] && { _fixed_map="${_fixed_map}${idx}:${sname}"$'\n'; (( idx++ )); }
+    done <<< "$(tmux list-sessions -F '#{session_name}' 2>/dev/null)"
+
+    # 按 session_activity 倒序排列（最近活動的在前）
+    local line sname
+    while IFS= read -r line; do
+        if [[ -n "$line" ]]; then
+            SESSION_DATA+=("$line")
+            IFS='|' read -r _ sname _ _ _ <<< "$line"
+            SESSION_SAFE+=("${sname//[^[:alnum:]._-]/_}")
+            # 從 _fixed_map 查找固定編號
+            local _fidx
+            _fidx=$(printf '%s' "$_fixed_map" | grep ":${sname}$" | head -1 | cut -d: -f1)
+            SESSION_FIXED_IDX+=("${_fidx:-?}")
+        fi
+    done <<< "$(tmux list-sessions \
+        -F '#{session_activity}|#{session_name}|#{session_attached}|#{session_windows}|#{session_created}' \
+        2>/dev/null | sort -t'|' -k1 -rn || true)"
+}
+
+# ── 背景：捕捉 pane 並取得 AI 摘要 ──────────────────────────────────────────
+# $1: session name, $2: "force" 強制重新呼叫 AI（略過快取）
+fetch_summary_bg() {
+    local session="$1"
+    local force="${2:-}"
+    local safe; safe=$(sanitize "$session")
+    local cap="$TEMP_DIR/cap_${safe}"
+    local sum="$TEMP_DIR/sum_${safe}"
+    local sug="$TEMP_DIR/sug_${safe}"
+    local cache_sum="$CACHE_DIR/sum_${safe}"
+    local cache_sug="$CACHE_DIR/sug_${safe}"
+
+    # SIGHUP/INT/TERM 免疫：popup 關閉時 tmux 會對 process group 送 SIGHUP，
+    # 這裡忽略它，讓背景 claude 呼叫能跑完並寫入快取。
+    trap '' HUP INT TERM
+
+    # 互斥鎖（atomic mkdir）：避免同一 session 同時跑多個 claude。
+    # 若鎖存在且未過期（<180s）視為有其他抓取進行中，直接放棄。
+    local lockdir="$TEMP_DIR/lock_${safe}"
+    if ! mkdir "$lockdir" 2>/dev/null; then
+        local _lock_age=999999 _lock_mt
+        _lock_mt=$(stat -f %m "$lockdir" 2>/dev/null || stat -c %Y "$lockdir" 2>/dev/null || echo 0)
+        _lock_age=$(( $(date +%s) - _lock_mt ))
+        if (( _lock_age < 180 )); then
+            return  # 其他抓取進行中
+        fi
+        # stale lock，搶占
+        rmdir "$lockdir" 2>/dev/null || true
+        mkdir "$lockdir" 2>/dev/null || return
+    fi
+    trap 'rmdir "$lockdir" 2>/dev/null' EXIT
+
+    # 0. 檢查快取（非 force 時，若快取「非空」且未超過 TTL 則直接使用）
+    #    用 -s（非空）而非 -f：空快取檔不算有效，避免被當成已抓取而長期顯示空白。
+    if [[ "$force" != "force" && -s "$cache_sum" ]]; then
+        local now cache_mtime age
+        now=$(date +%s)
+        # macOS stat 與 Linux stat 語法不同
+        if stat -f %m "$cache_sum" &>/dev/null; then
+            cache_mtime=$(stat -f %m "$cache_sum")
+        else
+            cache_mtime=$(stat -c %Y "$cache_sum" 2>/dev/null || echo 0)
+        fi
+        age=$(( now - cache_mtime ))
+        if (( age < CACHE_TTL )); then
+            cp "$cache_sum" "$sum"
+            [[ -f "$cache_sug" ]] && cp "$cache_sug" "$sug" || printf '' > "$sug"
+            # 仍然捕捉 pane 內容供 preview 使用
+            tmux capture-pane -t "$session" -p -S "-${CAPTURE_LINES}" 2>/dev/null \
+                | strip_ansi > "$cap" || true
+            return
+        fi
+    fi
+
+    # 注意：不要在這裡 touch 快取。先前的版本會在呼叫 claude 前先 touch 出
+    # 一個「又新又空」的快取檔；若 claude 被殺（popup 秒關），這個空檔會在
+    # TTL 內被當有效快取服務 → 摘要永遠空白。改用上面的 lockdir 做去重。
+
+    # 1. 捕捉 pane 內容
+    tmux capture-pane -t "$session" -p -S "-${CAPTURE_LINES}" 2>/dev/null \
+        | strip_ansi > "$cap" \
+        || { printf '(capture failed)' > "$sum"; return; }
+
+    # 2. 若沒有 claude CLI，跳過 AI 呼叫
+    if ! command -v claude &>/dev/null; then
+        printf '(claude CLI not found)' > "$sum"
+        printf '' > "$sug"
+        return
+    fi
+
+    # 3. 準備 prompt
+    local content; content=$(cat "$cap")
+    [[ -z "$content" ]] && content="(empty session)"
+
+    local prompt
+    printf -v prompt \
+'Analyze this tmux session terminal output. Session name: "%s"
+
+Terminal content (last %s lines):
+```
+%s
+```
+
+用繁體中文回覆，只回傳 JSON，不要解釋：
+{"summary": "<一句話概述這個 session 在做什麼，最多 40 字>", "name": "<suggested-name-max-20-chars-lowercase-hyphens>"}' \
+        "$session" "$CAPTURE_LINES" "${content:0:3000}"
+
+    # 4. 呼叫 claude CLI（使用 subscription）
+    local text
+    text=$(printf '%s' "$prompt" | claude -p --no-session-persistence --model "$MODEL" 2>/dev/null) \
+        || { printf '(claude error)' > "$sum"; return; }
+
+    [[ -z "${text:-}" ]] && { printf '(empty response)' > "$sum"; return; }
+
+    # 5. 從回應中解析 JSON
+    #    先移除 markdown code fence（模型常加 ```json ... ```）
+    text=$(printf '%s' "$text" | sed 's/^```[a-z]*//; s/```$//' | tr -d '\n')
+
+    local summary suggested
+    summary=$(printf '%s' "$text"  | json_extract summary)
+    suggested=$(printf '%s' "$text" | json_extract name)
+
+    printf '%s' "${summary:-?}"   > "$sum"
+    printf '%s' "${suggested:-}"  > "$sug"
+
+    # 6. 寫入快取
+    printf '%s' "${summary:-?}"  > "$cache_sum"
+    printf '%s' "${suggested:-}" > "$cache_sug"
+}
+
+# $1: "force" 強制重新呼叫 AI
+start_background_fetch() {
+    local force="${1:-}"
+    BG_PIDS=""
+    local i sname safe cache_sum cache_sug
+    local _fetch_list=()
+    for (( i = 0; i < ${#SESSION_DATA[@]}; i++ )); do
+        IFS='|' read -r _ sname _ _ _ <<< "${SESSION_DATA[$i]}"
+        safe="${SESSION_SAFE[$i]}"
+        cache_sum="$CACHE_DIR/sum_${safe}"
+        cache_sug="$CACHE_DIR/sug_${safe}"
+        # 先把快取中的舊摘要顯示出來（避免空白）；只有完全沒快取才顯示「載入中」。
+        if [[ -s "$cache_sum" ]]; then
+            cp "$cache_sum" "$TEMP_DIR/sum_${safe}" 2>/dev/null || true
+            if [[ -s "$cache_sug" ]]; then
+                cp "$cache_sug" "$TEMP_DIR/sug_${safe}" 2>/dev/null || true
+            else
+                printf '' > "$TEMP_DIR/sug_${safe}"
+            fi
+        else
+            printf '⋯ loading' > "$TEMP_DIR/sum_${safe}"
+            printf ''          > "$TEMP_DIR/sug_${safe}"
+        fi
+        _fetch_list+=("$sname")
+    done
+
+    # 限流背景抓取：用「單一 detached dispatcher」分批跑，最多 N 個 claude 同時起，
+    # 避免一次噴 13 個 node 冷啟把前景 UI 拖垮（這是 picker 遲鈍的主因）。
+    # dispatcher 本身已 detach，foreground 永遠不會被它 block。
+    # fetch_summary_bg 內有 per-session lock + cache TTL 短路，所以快取新鮮時幾乎秒回。
+    [[ ${#_fetch_list[@]} -eq 0 ]] && return
+    local max_parallel="${TCP_MAX_PARALLEL:-2}"
+    {
+        # popup 關閉時 tmux 會對 process group 送 SIGHUP，這裡忽略讓抓取跑完寫入快取。
+        trap '' HUP INT TERM
+        local running=0 s
+        for s in "${_fetch_list[@]}"; do
+            fetch_summary_bg "$s" "$force" &
+            (( running++ ))
+            # 湊滿一批就等整批結束再繼續（chunked，bash 3.2 相容、不需 wait -n）
+            if (( running >= max_parallel )); then
+                wait
+                running=0
+            fi
+        done
+        wait
+    } &
+    disown 2>/dev/null || true
+}
+
+# ── 渲染選單 ─────────────────────────────────────────────────────────────────
+render() {
+    local total=${#SESSION_DATA[@]}
+    update_term_size
+
+    # 一次撈所有 tmux env vars（Bash 3.2 相容：用換行列表代替 associative array）
+    local _render_now
+    _render_now=$(date +%s)
+    # 一次撈所有 window 的 per-window Claude 狀態（newline 包夾，方便純 bash 比對）
+    # 第 4 欄 viewed=1 表示該 window 此刻正被觀看 (active + session attached)，
+    # 聚合時會略過——你正待著的 session 不需要在 picker 自我標記。
+    local _claude_win_dump=$'\n'
+    _claude_win_dump+="$(tmux list-windows -a -F '#{session_name}|#{@claude_state}|#{@claude_notify}|#{?#{&&:#{window_active},#{session_attached}},1,0}' 2>/dev/null || true)"
+    _claude_win_dump+=$'\n'
+
+    # 收集所有 pane 的前景程序，用於驗證 claude 是否真的在執行
+    local _pane_fg=$'\n'
+    _pane_fg+="$(tmux list-panes -a -F '#{session_name}|#{pane_current_command}' 2>/dev/null || true)"
+    _pane_fg+=$'\n'
+
+    local header_rows=3
+    local footer_rows=2
+    local available=$(( TERM_ROWS - header_rows - footer_rows ))
+
+    # 動態分配 list 與 preview：list 優先（手機/小視窗時優先顯示 session 列表）
+    # preview 需要 2 行框架（border + title 列）；list 至少保留 5 行
+    local min_list=5
+    local preview_lines=$PREVIEW_LINES
+    local max_preview_lines=$(( available - min_list - 2 ))
+    (( max_preview_lines < 0 )) && max_preview_lines=0
+    (( preview_lines > max_preview_lines )) && preview_lines=$max_preview_lines
+
+    local preview_rows=0
+    (( preview_lines > 0 )) && preview_rows=$(( preview_lines + 2 ))
+
+    local list_rows=$(( available - preview_rows ))
+    [[ $list_rows -lt 2 ]] && list_rows=2
+
+    # 調整 scroll
+    if (( SELECTED_IDX < SCROLL_OFFSET )); then
+        SCROLL_OFFSET=$SELECTED_IDX
+    elif (( SELECTED_IDX >= SCROLL_OFFSET + list_rows )); then
+        SCROLL_OFFSET=$(( SELECTED_IDX - list_rows + 1 ))
+    fi
+
+    # 移到左上角（不清屏，避免閃爍）
+    goto 1 1
+
+    # ── Header ──────────────────────────────────────────────────────────────
+    local title=" tmux Session Manager "
+    local cnt_info="[${total} sessions]"
+    local pad=$(( (TERM_COLS - ${#title} - ${#cnt_info}) / 2 ))
+    [[ $pad -lt 0 ]] && pad=0
+    printf "${CSI}36;1m%*s%s${CSI}2m%*s%s${CSI}m" \
+        $pad '' "$title" $pad '' "$cnt_info"
+    clreol; printf '\n'
+    border_line
+    printf "${CSI}2m     %-19s %-3s    %-8s %-*s${CSI}m" \
+        "SESSION" "WIN" "AGO" $(( TERM_COLS - 43 )) "AI SUMMARY"
+    clreol; printf '\n'
+
+    # ── Session list ─────────────────────────────────────────────────────────
+    local i activity sname attached windows safe sum_file summary is_sel row_end
+    for (( i = SCROLL_OFFSET; i < total && i < SCROLL_OFFSET + list_rows; i++ )); do
+        IFS='|' read -r activity sname attached windows _ <<< "${SESSION_DATA[$i]}"
+        safe="${SESSION_SAFE[$i]}"
+        sum_file="$TEMP_DIR/sum_${safe}"
+        summary=""
+        [[ -f "$sum_file" ]] && IFS= read -r summary < "$sum_file" 2>/dev/null
+
+        is_sel=0
+        [[ $i -eq $SELECTED_IDX ]] && is_sel=1
+
+        if [[ $is_sel -eq 1 ]]; then
+            printf "${CSI}48;5;236m${CSI}1;32m▶ "
+        else
+            printf "  "
+        fi
+
+        # 固定編號（對應 ` 0 ~ ` 9 快捷鍵）
+        local fidx="${SESSION_FIXED_IDX[$i]}"
+        if (( fidx < 10 )); then
+            printf "${CSI}2m%d${CSI}m " "$fidx"
+        else
+            printf "${CSI}2m%d${CSI}m" "$fidx"
+        fi
+        [[ $is_sel -eq 1 ]] && printf "${CSI}48;5;236m"
+
+        # Session 名稱（最多 20 字）
+        printf "${CSI}33m%-19.19s${CSI}m" "$sname"
+        [[ $is_sel -eq 1 ]] && printf "${CSI}48;5;236m"
+
+        # Window 數
+        printf "${CSI}2m %-2s ${CSI}m" "$windows"
+        [[ $is_sel -eq 1 ]] && printf "${CSI}48;5;236m"
+
+        # Attached 指示燈
+        if [[ "$attached" == "1" ]]; then
+            printf "${CSI}32m●${CSI}m"
+        else
+            printf " "
+        fi
+        [[ $is_sel -eq 1 ]] && printf "${CSI}48;5;236m"
+
+        # Claude 狀態指示燈（聚合 session 內所有 window 的 per-window options）
+        #   notify=1 若任一 window 有未讀通知；working 若任一 window 執行中
+        #   略過 viewed=1 的 window（你正看著的 session 不自我標記）
+        local claude_state="" notify_flag="" _wl="$_claude_win_dump" _rest="" _st="" _nf="" _vw="" _tmp=""
+        while [[ "$_wl" == *$'\n'"${sname}|"* ]]; do
+            _wl="${_wl#*$'\n'"${sname}|"}"
+            _rest="${_wl%%$'\n'*}"          # "state|notify|viewed"
+            _st="${_rest%%|*}"              # state
+            _tmp="${_rest#*|}"              # "notify|viewed"
+            _nf="${_tmp%%|*}"              # notify
+            _vw="${_tmp##*|}"              # viewed
+            [[ "$_vw" == "1" ]] && continue
+            [[ "$_nf" == "1" ]] && notify_flag="1"
+            if [[ "$_st" == "working" ]]; then
+                claude_state="working"
+            elif [[ -z "$claude_state" && -n "$_st" ]]; then
+                claude_state="$_st"
+            fi
+        done
+
+        # 驗證 claude 是否真的還在執行：檢查 session 中是否有非 shell 前景程序
+        local _claude_alive=0 _sess_panes="" _pcmd=""
+        if [[ -n "$claude_state" || "$notify_flag" == "1" ]]; then
+            _sess_panes="$_pane_fg"
+            while [[ "$_sess_panes" == *$'\n'"${sname}|"* ]]; do
+                _sess_panes="${_sess_panes#*$'\n'${sname}|}"
+                _pcmd="${_sess_panes%%$'\n'*}"
+                case "$_pcmd" in
+                    bash|zsh|fish|sh|dash|ksh|login) ;;
+                    *) _claude_alive=1; break ;;
+                esac
+            done
+            # 清理過期的 window options（claude 已不在執行）
+            if [[ $_claude_alive -eq 0 ]]; then
+                local _w
+                while IFS= read -r _w; do
+                    [[ -n "$_w" ]] || continue
+                    tmux set-option -wu -t "$_w" @claude_state 2>/dev/null || true
+                    tmux set-option -wu -t "$_w" @claude_notify 2>/dev/null || true
+                done <<< "$(tmux list-windows -t "$sname" -F '#{window_id}' 2>/dev/null)"
+            fi
+        fi
+
+        if [[ $_claude_alive -eq 1 && "$notify_flag" == "1" ]]; then
+            printf "${CSI}m✳${CSI}m "          # 執行完且未讀
+        elif [[ $_claude_alive -eq 1 && "$claude_state" == "working" ]]; then
+            printf "${CSI}2m·${CSI}m "         # dim：執行中
+        else
+            printf "  "                        # 已讀閒置 / 無 claude
+        fi
+        [[ $is_sel -eq 1 ]] && printf "${CSI}48;5;236m"
+
+        # 上次存取時間（inline 避免 $() fork）
+        local ago_str _diff=$(( _render_now - activity ))
+        if (( _diff < 60 )); then ago_str="${_diff}s ago"
+        elif (( _diff < 3600 )); then ago_str="$(( _diff / 60 ))m ago"
+        elif (( _diff < 86400 )); then ago_str="$(( _diff / 3600 ))h ago"
+        else ago_str="$(( _diff / 86400 ))d ago"
+        fi
+        printf "${CSI}2;36m%-8s${CSI}m" "$ago_str"
+        [[ $is_sel -eq 1 ]] && printf "${CSI}48;5;236m"
+
+        # AI 摘要（只截斷不 pad，避免 Unicode 寬字元導致 wrap）
+        local max_sum=$(( TERM_COLS - 46 ))
+        [[ $max_sum -lt 5 ]] && max_sum=5
+        if [[ -n "$summary" ]]; then
+            if [[ $is_sel -eq 1 ]]; then
+                printf "${CSI}37m%.*s" $max_sum "$summary"
+            else
+                printf "${CSI}2m%.*s" $max_sum "$summary"
+            fi
+        fi
+
+        printf "${CSI}m"
+        clreol; printf '\n'
+    done
+
+    # 填滿剩餘的 list 區域（防止舊行殘留）
+    local displayed=$(( total < list_rows ? total : list_rows ))
+    for (( i = displayed; i < list_rows; i++ )); do
+        clreol; printf '\n'
+    done
+
+    # ── Preview ──────────────────────────────────────────────────────────────
+    # 若終端太矮（preview_lines=0），完全省略 preview 區塊把空間讓給 list
+    if (( preview_lines > 0 )); then
+        border_line
+
+        if [[ $total -gt 0 ]]; then
+            IFS='|' read -r _ sname _ _ _ <<< "${SESSION_DATA[$SELECTED_IDX]}"
+            safe="${SESSION_SAFE[$SELECTED_IDX]}"
+            local cap_file="$TEMP_DIR/cap_${safe}"
+            local sug_file="$TEMP_DIR/sug_${safe}"
+            local suggest=""
+            [[ -f "$sug_file" ]] && IFS= read -r suggest < "$sug_file" 2>/dev/null
+
+            printf "${CSI}1m  Preview: ${CSI}33m%-20.20s${CSI}m" "$sname"
+            if [[ -n "$suggest" ]]; then
+                printf "  ${CSI}2m→ rename to: ${CSI}35m%s${CSI}m" "$suggest"
+            fi
+            clreol; printf '\n'
+
+            local line_count=0
+            if [[ -f "$cap_file" ]]; then
+                while IFS= read -r line && (( line_count < preview_lines )); do
+                    printf "${CSI}2m  %-*.*s${CSI}m" \
+                        $(( TERM_COLS - 2 )) $(( TERM_COLS - 2 )) "$line"
+                    clreol; printf '\n'
+                    (( line_count++ ))
+                done < <(tail -n $preview_lines "$cap_file")
+            fi
+            # 填滿空白 preview 行
+            for (( i = line_count; i < preview_lines; i++ )); do
+                clreol; printf '\n'
+            done
+        else
+            for (( i = 0; i < preview_lines + 1; i++ )); do
+                clreol; printf '\n'
+            done
+        fi
+    fi
+
+    # ── Footer ───────────────────────────────────────────────────────────────
+    border_line
+    local footer="  [j/k] Nav  [CR] Attach  [r] Rename  [d] Kill  [n] New  [R] AI  [Esc] Quit"
+    # 截斷 footer 避免 wrap 導致溢出
+    printf "${CSI}2m%.*s${CSI}m" $(( TERM_COLS - 1 )) "$footer"
+    clreol
+}
+
+# ── 讀取按鍵（含方向鍵 escape sequence） ────────────────────────────────────
+# 結果存入全域變數 KEY_RESULT（避免 $() 吞 newline 的問題）
+KEY_RESULT=""
+read_key() {
+    local key="" seq=""
+    KEY_RESULT=""
+    # 不用 -d ''（NUL delimiter 在某些 bash 版本會導致 read 卡住）
+    # 改用 return code 區分 Enter（rc=0, key=""）vs timeout（rc>128）
+    # bash 3.2 需要 -d '' 才能讓 -n1 -t 正常運作
+    # -d '' 把 delimiter 設為 NUL，所以 Enter（\n）會存入 key 而非被吞掉
+    local rc=0
+    IFS= read -r -s -d '' -n1 -t 0.35 key || rc=$?
+    if [[ -z "$key" ]]; then
+        # rc>128 = timeout（正常輪詢）；rc 1~128 = EOF，代表 tty 已消失
+        # （popup 被關、client detach）。不退出的話主迴圈會變成無人看管的
+        # busy loop，以每秒 ~3 次的頻率 fork tmux/tput 永遠跑下去。
+        if (( rc > 0 && rc <= 128 )); then
+            log "read EOF (rc=$rc): tty gone, exiting"
+            exit 0
+        fi
+        return  # timeout，key 為空字串
+    elif [[ "$key" == $'\n' || "$key" == $'\r' ]]; then
+        KEY_RESULT="ENTER"
+    elif [[ "$key" == $'\033' ]]; then
+        IFS= read -r -s -d '' -n2 -t 0.05 seq || true
+        KEY_RESULT="${key}${seq}"
+    else
+        KEY_RESULT="$key"
+    fi
+    log "key: ${KEY_RESULT}"
+}
+
+# ── 動作：Rename ─────────────────────────────────────────────────────────────
+do_rename() {
+    local session="$1"
+    local old_safe="${SESSION_SAFE[$SELECTED_IDX]}"
+    local suggest=""
+    [[ -f "$TEMP_DIR/sug_${old_safe}" ]] && suggest=$(cat "$TEMP_DIR/sug_${old_safe}")
+
+    tput cnorm
+    goto "$TERM_ROWS" 1; clreol
+    if [[ -n "$suggest" ]]; then
+        printf "  Rename '%.15s' [Enter=AI: %s]: " "$session" "$suggest"
+    else
+        printf "  Rename '%.15s' → " "$session"
+    fi
+
+    local new_name="" final_name=""
+    IFS= read -r new_name
+    tput civis
+
+    if [[ -n "$new_name" ]]; then
+        if (( ${#new_name} > 20 )); then
+            goto "$TERM_ROWS" 1; clreol
+            printf "  Too long (%d chars, max 20)" "${#new_name}"
+            sleep 1
+            return
+        fi
+        final_name="$new_name"
+    elif [[ -n "$suggest" ]]; then
+        final_name="$suggest"
+    fi
+
+    if [[ -n "$final_name" ]]; then
+        tmux rename-session -t "$session" "$final_name" 2>/dev/null || true
+        # 搬移 temp/cache 檔案到新名字，保留 AI 摘要
+        local new_safe="${final_name//[^[:alnum:]._-]/_}"
+        if [[ "$old_safe" != "$new_safe" ]]; then
+            for prefix in sum sug cap; do
+                [[ -f "$TEMP_DIR/${prefix}_${old_safe}" ]] && \
+                    mv "$TEMP_DIR/${prefix}_${old_safe}" "$TEMP_DIR/${prefix}_${new_safe}" 2>/dev/null || true
+            done
+            for prefix in sum sug; do
+                [[ -f "$CACHE_DIR/${prefix}_${old_safe}" ]] && \
+                    mv "$CACHE_DIR/${prefix}_${old_safe}" "$CACHE_DIR/${prefix}_${new_safe}" 2>/dev/null || true
+            done
+        fi
+    fi
+}
+
+# ── 動作：Kill session ────────────────────────────────────────────────────────
+do_kill() {
+    local session="$1"
+    tput cnorm
+    goto "$TERM_ROWS" 1; clreol
+    printf "  Kill session '%.20s'? [y/N]: " "$session"
+    local confirm=""
+    IFS= read -r -n1 confirm
+    tput civis
+
+    if [[ "$confirm" == [yY] ]]; then
+        tmux kill-session -t "$session" 2>/dev/null || true
+        return 0
+    fi
+    return 1
+}
+
+# ── 重新整理所有 AI 摘要 ──────────────────────────────────────────────────────
+refresh_all_summaries() {
+    local i sname safe
+    for (( i = 0; i < ${#SESSION_DATA[@]}; i++ )); do
+        IFS='|' read -r _ sname _ _ _ <<< "${SESSION_DATA[$i]}"
+        safe="${SESSION_SAFE[$i]}"
+        rm -f "$TEMP_DIR/sum_${safe}" "$TEMP_DIR/sug_${safe}" "$TEMP_DIR/cap_${safe}"
+    done
+    start_background_fetch "force"
+}
+
+# ── 主程式 ───────────────────────────────────────────────────────────────────
+main() {
+    # 切換到 alternate screen buffer
+    tput smcup
+    tput civis  # 隱藏游標
+
+    # Handle resize
+    trap 'update_term_size' WINCH
+
+    # 載入 sessions
+    load_sessions
+    local total=${#SESSION_DATA[@]}
+    log "loaded ${total} sessions"
+
+    if [[ $total -eq 0 ]]; then
+        tput rmcup; tput cnorm
+        printf 'No tmux sessions found.\nPress [n] to create one, or [q] to quit: '
+        local ch; IFS= read -r -n1 ch
+        [[ "$ch" == [nN] ]] && exec tmux new-session
+        exit 0
+    fi
+
+    # 啟動背景 AI 摘要
+    start_background_fetch
+
+    # 初次渲染
+    render
+
+    # ── 事件迴圈 ──────────────────────────────────────────────────────────────
+    while true; do
+        total=${#SESSION_DATA[@]}
+        [[ $SELECTED_IDX -ge $total ]] && SELECTED_IDX=$(( total - 1 ))
+        [[ $SELECTED_IDX -lt 0 ]]      && SELECTED_IDX=0
+
+        read_key
+
+        case "$KEY_RESULT" in
+
+            # ── 移動 ──────────────────────────────────────────────────────
+            $'\033[A'|k)  # Up (wrap around)
+                SELECTED_IDX=$(( SELECTED_IDX > 0 ? SELECTED_IDX - 1 : total - 1 ))
+                ;;
+            $'\033[B'|j)  # Down (wrap around)
+                SELECTED_IDX=$(( SELECTED_IDX < total - 1 ? SELECTED_IDX + 1 : 0 ))
+                ;;
+            g)  SELECTED_IDX=0 ;;              # 跳到頂部
+            G)  SELECTED_IDX=$(( total - 1 )) ;;  # 跳到底部
+
+            # ── Attach（Enter） ────────────────────────────────────────────
+            ENTER|$'\r')
+                if [[ $total -gt 0 ]]; then
+                    local sname
+                    IFS='|' read -r _ sname _ _ _ <<< "${SESSION_DATA[$SELECTED_IDX]}"
+                    log "ENTER: attaching to '$sname' (TMUX=${TMUX:-unset})"
+                    # 清除該 session 所有 window 的未讀通知（per-window options）
+                    while IFS= read -r _w; do
+                        [[ -n "$_w" ]] && tmux set-option -wu -t "$_w" @claude_notify 2>/dev/null || true
+                    done <<< "$(tmux list-windows -t "$sname" -F '#{window_id}' 2>/dev/null)"
+                    if [[ -n "$TMUX" ]]; then
+                        # Inside tmux (e.g. popup): switch the outer client and exit
+                        tmux switch-client -t "$sname"
+                        exit 0
+                    else
+                        tput rmcup; tput cnorm
+                        tmux attach-session -t "$sname"
+                        # 回來後重啟選單
+                        tput smcup; tput civis
+                        load_sessions
+                        start_background_fetch
+                    fi
+                fi
+                ;;
+
+            # ── Rename ────────────────────────────────────────────────────
+            r)
+                if [[ $total -gt 0 ]]; then
+                    local sname
+                    IFS='|' read -r _ sname _ _ _ <<< "${SESSION_DATA[$SELECTED_IDX]}"
+                    do_rename "$sname"
+                    load_sessions
+                fi
+                ;;
+
+            # ── Kill ──────────────────────────────────────────────────────
+            d|x)
+                if [[ $total -gt 0 ]]; then
+                    local sname
+                    IFS='|' read -r _ sname _ _ _ <<< "${SESSION_DATA[$SELECTED_IDX]}"
+                    do_kill "$sname" && {
+                        load_sessions
+                        total=${#SESSION_DATA[@]}
+                        [[ $SELECTED_IDX -ge $total ]] && SELECTED_IDX=$(( total > 0 ? total - 1 : 0 ))
+                    }
+                fi
+                ;;
+
+            # ── New session ───────────────────────────────────────────────
+            n)
+                tput cnorm
+                goto "$TERM_ROWS" 1; clreol
+                printf "  New session name: "
+                local new_sess_name=""
+                IFS= read -r new_sess_name
+                tput civis
+                if [[ -n "$new_sess_name" ]]; then
+                    tmux new-session -d -s "$new_sess_name"
+                    load_sessions
+                    start_background_fetch
+                    SELECTED_IDX=0
+                fi
+                ;;
+
+            # ── Refresh AI summaries ──────────────────────────────────────
+            R)
+                refresh_all_summaries
+                ;;
+
+            # ── Reload session list ───────────────────────────────────────
+            l|$'\014')  # l 或 Ctrl+L
+                load_sessions
+                ;;
+
+            # ── Quit（Esc） ────────────────────────────────────────────────
+            $'\033')
+                # 確認不是方向鍵等 escape sequence（那些已在上面處理）
+                log "ESC: exiting"
+                exit 0
+                ;;
+
+        esac
+
+        # 每輪結束後重繪（含 timeout 時更新 AI 摘要）
+        render
+    done
+}
+
+main "$@"

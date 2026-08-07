@@ -1,0 +1,36 @@
+{
+  "//": "tmux-claude-picker — merge the `hooks` block into ~/.claude/settings.json. If you already have UserPromptSubmit / Stop / Notification entries, append these to the existing `hooks` arrays instead of replacing them.",
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/prompt-submit-hook.sh"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/stop-hook.sh"
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/notification-hook.sh"
+          }
+        ]
+      }
+    ]
+  }
+}
